@@ -3,10 +3,17 @@
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import subprocess
 import sys
 
 from bugmuseum.models import Exhibit, Repo
 from bugmuseum.store import RepoAlreadyExistsError, SchemaVersionError, Store
+
+INTERPRETER_PROBE_TIMEOUT_SECONDS = 5
+_INTERPRETER_PROBE_PREFIX = "BUGMUSEUM_PY:"
+_INTERPRETER_PROBE_CODE = (
+    f"import sys; print('{_INTERPRETER_PROBE_PREFIX}%d' % sys.version_info[0])"
+)
 
 
 class BugMuseumError(Exception):
@@ -55,19 +62,50 @@ def _normalize_interpreter_path(python_path: str | Path) -> str:
     return os.path.abspath(os.path.expanduser(str(python_path)))
 
 
-def _is_usable_interpreter(python_path: str) -> bool:
+def _interpreter_error(python_path: str) -> str | None:
+    """Return an error message if `python_path` is not a working Python 3 interpreter."""
     if not os.path.isfile(python_path):
-        return False
+        return f"Python interpreter not found: {python_path}"
     if os.name != "nt" and not os.access(python_path, os.X_OK):
-        return False
-    return True
+        return f"Python interpreter is not executable: {python_path}"
+    try:
+        proc = subprocess.run(
+            [python_path, "-c", _INTERPRETER_PROBE_CODE],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=INTERPRETER_PROBE_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return (
+            f"Python interpreter timed out after "
+            f"{INTERPRETER_PROBE_TIMEOUT_SECONDS}s: {python_path}"
+        )
+    except OSError as exc:
+        return f"Could not run Python interpreter ({exc}): {python_path}"
+
+    output = proc.stdout.strip()
+    if proc.returncode != 0:
+        return (
+            f"Python interpreter failed (exit code {proc.returncode}): {python_path}"
+        )
+    if not output.startswith(_INTERPRETER_PROBE_PREFIX):
+        return f"Not a valid Python 3 interpreter: {python_path}"
+    major = output.removeprefix(_INTERPRETER_PROBE_PREFIX)
+    if major != "3":
+        return f"Python 3 interpreter required (found Python {major}): {python_path}"
+    return None
+
+
+def _is_usable_interpreter(python_path: str) -> bool:
+    return _interpreter_error(python_path) is None
 
 
 def _validate_interpreter(python_path: str) -> None:
-    if not os.path.isfile(python_path):
-        raise ValidationError(f"Python interpreter not found: {python_path}")
-    if os.name != "nt" and not os.access(python_path, os.X_OK):
-        raise ValidationError(f"Python interpreter is not executable: {python_path}")
+    error = _interpreter_error(python_path)
+    if error is not None:
+        raise ValidationError(error)
 
 
 def _venv_python_path(repo_path: Path) -> Path:
