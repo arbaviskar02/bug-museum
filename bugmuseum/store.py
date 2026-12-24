@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import sqlite3
 
-from bugmuseum.models import Exhibit, Repo
+from bugmuseum.models import Attempt, Exhibit, Repo
 
 SCHEMA_VERSION = 1
 DB_FILENAME = "bugmuseum.db"
@@ -30,8 +30,12 @@ def default_db_path() -> Path:
     return Path.home() / ".bugmuseum" / DB_FILENAME
 
 
-def _utc_now_iso() -> str:
+def utc_now_iso() -> str:
+    """Return the current UTC timestamp as an ISO-8601 string."""
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+_utc_now_iso = utc_now_iso
 
 
 def _row_to_repo(row: sqlite3.Row) -> Repo:
@@ -53,6 +57,17 @@ def _row_to_exhibit(row: sqlite3.Row) -> Exhibit:
         test_files=tuple(json.loads(row["test_files"])),
         status=str(row["status"]),
         reject_reason=row["reject_reason"],
+    )
+
+
+def _row_to_attempt(row: sqlite3.Row) -> Attempt:
+    return Attempt(
+        id=int(row["id"]),
+        exhibit_id=int(row["exhibit_id"]),
+        started_at=str(row["started_at"]),
+        finished_at=row["finished_at"],
+        result=row["result"],
+        seen_solution=bool(row["seen_solution"]),
     )
 
 
@@ -315,3 +330,176 @@ class Store:
                 """
             ).fetchall()
             return [(_row_to_exhibit(row), str(row["repo_path"])) for row in rows]
+
+    def get_repo_by_id(self, repo_id: int) -> Repo | None:
+        """Fetch a registered repository by ID, if present."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT id, path, python_path, added_at FROM repos WHERE id = ?",
+                (repo_id,),
+            ).fetchone()
+            return _row_to_repo(row) if row is not None else None
+
+    def get_exhibit_by_id(self, exhibit_id: int) -> Exhibit | None:
+        """Fetch an exhibit by ID, if present."""
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT
+                    id, repo_id, fix_sha, parent_sha, title,
+                    test_files, status, reject_reason
+                FROM exhibits
+                WHERE id = ?
+                """,
+                (exhibit_id,),
+            ).fetchone()
+            return _row_to_exhibit(row) if row is not None else None
+
+    def start_attempt(
+        self,
+        exhibit_id: int,
+        started_at: str | None = None,
+    ) -> Attempt:
+        """Insert an open attempt row when a replay run begins."""
+        timestamp = started_at if started_at is not None else utc_now_iso()
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """
+                INSERT INTO attempts (exhibit_id, started_at, finished_at, result, seen_solution)
+                VALUES (?, ?, NULL, NULL, 0)
+                """,
+                (exhibit_id, timestamp),
+            )
+            row = conn.execute(
+                """
+                SELECT id, exhibit_id, started_at, finished_at, result, seen_solution
+                FROM attempts
+                WHERE id = ?
+                """,
+                (cursor.lastrowid,),
+            ).fetchone()
+            return _row_to_attempt(row)
+
+    def complete_open_attempt(
+        self,
+        exhibit_id: int,
+        result: str,
+        finished_at: str | None = None,
+        min_attempt_id: int | None = None,
+    ) -> Attempt | None:
+        """Finish the latest open attempt for an exhibit (optionally since `min_attempt_id`)."""
+        timestamp = finished_at if finished_at is not None else utc_now_iso()
+        with self._connect() as conn:
+            if min_attempt_id is not None:
+                row = conn.execute(
+                    """
+                    SELECT id FROM attempts
+                    WHERE exhibit_id = ? AND finished_at IS NULL AND id >= ?
+                    ORDER BY id DESC
+                    LIMIT 1
+                    """,
+                    (exhibit_id, min_attempt_id),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT id FROM attempts
+                    WHERE exhibit_id = ? AND finished_at IS NULL
+                    ORDER BY id DESC
+                    LIMIT 1
+                    """,
+                    (exhibit_id,),
+                ).fetchone()
+            if row is None:
+                return None
+            attempt_id = int(row["id"])
+            conn.execute(
+                "UPDATE attempts SET finished_at = ?, result = ? WHERE id = ?",
+                (timestamp, result, attempt_id),
+            )
+            updated = conn.execute(
+                """
+                SELECT id, exhibit_id, started_at, finished_at, result, seen_solution
+                FROM attempts
+                WHERE id = ?
+                """,
+                (attempt_id,),
+            ).fetchone()
+            return _row_to_attempt(updated)
+
+    def add_attempt(
+        self,
+        exhibit_id: int,
+        started_at: str,
+        finished_at: str,
+        result: str,
+        seen_solution: bool = False,
+    ) -> Attempt:
+        """Insert a completed attempt row and return it."""
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """
+                INSERT INTO attempts (exhibit_id, started_at, finished_at, result, seen_solution)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (exhibit_id, started_at, finished_at, result, int(seen_solution)),
+            )
+            row = conn.execute(
+                """
+                SELECT id, exhibit_id, started_at, finished_at, result, seen_solution
+                FROM attempts
+                WHERE id = ?
+                """,
+                (cursor.lastrowid,),
+            ).fetchone()
+            return _row_to_attempt(row)
+
+    def has_passed_attempt(
+        self,
+        exhibit_id: int,
+        min_attempt_id: int | None = None,
+    ) -> bool:
+        """Return True if a passing attempt exists for `exhibit_id` (optionally since `min_attempt_id`)."""
+        with self._connect() as conn:
+            if min_attempt_id is not None:
+                row = conn.execute(
+                    """
+                    SELECT 1 FROM attempts
+                    WHERE exhibit_id = ? AND result = 'pass' AND id >= ?
+                    LIMIT 1
+                    """,
+                    (exhibit_id, min_attempt_id),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT 1 FROM attempts
+                    WHERE exhibit_id = ? AND result = 'pass'
+                    LIMIT 1
+                    """,
+                    (exhibit_id,),
+                ).fetchone()
+            return row is not None
+
+    def list_attempts(self, exhibit_id: int | None = None) -> list[Attempt]:
+        """Return attempts ordered by id, optionally filtered to one exhibit."""
+        with self._connect() as conn:
+            if exhibit_id is not None:
+                rows = conn.execute(
+                    """
+                    SELECT id, exhibit_id, started_at, finished_at, result, seen_solution
+                    FROM attempts
+                    WHERE exhibit_id = ?
+                    ORDER BY id ASC
+                    """,
+                    (exhibit_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT id, exhibit_id, started_at, finished_at, result, seen_solution
+                    FROM attempts
+                    ORDER BY id ASC
+                    """
+                ).fetchall()
+            return [_row_to_attempt(row) for row in rows]

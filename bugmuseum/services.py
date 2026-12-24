@@ -16,14 +16,30 @@ from bugmuseum.git_reader import (
     list_fix_commits,
     split_changed_files,
 )
-from bugmuseum.models import Exhibit, Repo, RunResult
+from bugmuseum.models import Attempt, Exhibit, Repo, RunResult
 from bugmuseum.runner import (
     DEFAULT_TEST_TIMEOUT_SECONDS,
     check_pytest_available,
     run_pytest,
 )
-from bugmuseum.store import RepoAlreadyExistsError, SchemaVersionError, Store
-from bugmuseum.workspace import WorkspaceError, build_fix_snapshot, build_parent_snapshot
+from bugmuseum.store import (
+    RepoAlreadyExistsError,
+    SchemaVersionError,
+    Store,
+    utc_now_iso,
+)
+from bugmuseum.workspace import (
+    CheckSandboxResult,
+    RunInfo,
+    WorkspaceError,
+    build_check_sandbox,
+    build_fix_snapshot,
+    build_parent_snapshot,
+    create_replay_workspace,
+    exhibit_workspace_root,
+    get_latest_run,
+    record_run_start_attempt,
+)
 
 INTERPRETER_PROBE_TIMEOUT_SECONDS = 5
 _INTERPRETER_PROBE_PREFIX = "BUGMUSEUM_PY:"
@@ -42,6 +58,10 @@ class ValidationError(BugMuseumError):
 
 class RepoAlreadyRegisteredError(BugMuseumError):
     """Raised when initializing a repository that is already registered."""
+
+
+class WorkspaceAlreadyExistsError(BugMuseumError):
+    """Raised when replaying an exhibit whose latest run has not passed yet."""
 
 
 @dataclass(frozen=True)
@@ -72,6 +92,31 @@ class RepoScanSummary:
     retried_rejected: int = 0
     skipped: int = 0
     error: str | None = None
+
+
+@dataclass(frozen=True)
+class ReplayResult:
+    """Outcome of creating a fresh replay run workspace."""
+
+    exhibit: Exhibit
+    run_number: int
+    workspace_path: Path
+    attempt: Attempt
+
+
+@dataclass(frozen=True)
+class CheckResult:
+    """Outcome of checking the latest replay run against canonical tests."""
+
+    exhibit: Exhibit
+    run: RunInfo
+    result: str
+    detail: str | None
+    run_result: RunResult
+    sandbox: CheckSandboxResult
+    attempt: Attempt | None
+    already_passed: bool
+    attempt_recorded: bool
 
 
 def _normalize_repo_path(repo_path: str | Path) -> Path:
@@ -282,6 +327,35 @@ def _check_fix_result(res: RunResult) -> str | None:
     return None
 
 
+def classify_check_result(res: RunResult) -> tuple[str, str | None]:
+    """Classify a check `RunResult` into a distinct `attempts.result` label and detail."""
+    if res.timed_out:
+        return "timeout", f"tests timed out ({res.error})"
+    if res.error:
+        return "error", f"test runner error: {res.error}"
+    if res.leaked_imports:
+        return (
+            "error",
+            "tests imported from current repo instead of snapshot: "
+            + ", ".join(res.leaked_imports[:3]),
+        )
+    if res.collection_errors > 0:
+        return "collection_error", f"collection/import error (exit code {res.exit_code})"
+    if res.setup_errors > 0:
+        return "setup_error", f"fixture setup error (exit code {res.exit_code})"
+    if res.teardown_errors > 0:
+        return "teardown_error", f"fixture teardown error (exit code {res.exit_code})"
+    if res.collected == 0:
+        return "error", f"collected 0 tests (exit code {res.exit_code})"
+    if res.exit_code == 0 and res.failed == 0 and res.passed > 0:
+        return "pass", None
+    if res.exit_code == 1 and res.failed > 0:
+        return "fail", f"{res.failed} test(s) failed"
+    if res.exit_code == 0 and res.passed == 0:
+        return "error", "no tests passed on check run"
+    return "error", f"unexpected test exit code {res.exit_code}"
+
+
 def _validate_commit(
     repo: Repo,
     commit: CommitInfo,
@@ -436,3 +510,164 @@ def scan_all(
         scan_repo(repo, active_store, retry_rejected=retry_rejected, timeout=timeout)
         for repo in active_store.list_repos()
     ]
+
+
+def _load_ready_exhibit_and_repo(store: Store, exhibit_id: int) -> tuple[Exhibit, Repo]:
+    exhibit = store.get_exhibit_by_id(exhibit_id)
+    if exhibit is None:
+        raise ValidationError(f"Exhibit #{exhibit_id} not found.")
+    if exhibit.status != "ready":
+        reason = f" ({exhibit.reject_reason})" if exhibit.reject_reason else ""
+        raise ValidationError(
+            f"Exhibit #{exhibit_id} is not ready (status: {exhibit.status}{reason})."
+        )
+    repo = store.get_repo_by_id(exhibit.repo_id)
+    if repo is None:
+        raise ValidationError(
+            f"Repository #{exhibit.repo_id} for exhibit #{exhibit_id} not found."
+        )
+    if not Path(repo.path).is_dir():
+        raise ValidationError(f"Repository path not found: {repo.path}")
+    return exhibit, repo
+
+
+def _run_has_passed(store: Store, exhibit_id: int, run: RunInfo) -> bool:
+    if run.start_attempt_id is None:
+        return False
+    return store.has_passed_attempt(exhibit_id, min_attempt_id=run.start_attempt_id)
+
+
+def replay_exhibit(
+    exhibit_id: int,
+    store: Store | None = None,
+) -> ReplayResult:
+    """Create `exhibit-<id>/run-<n>` if no run exists or the latest run has passed."""
+    active_store = _open_store(store)
+    exhibit, repo = _load_ready_exhibit_and_repo(active_store, exhibit_id)
+
+    exhibit_root = exhibit_workspace_root(active_store.db_path, exhibit.id)
+    latest_run = get_latest_run(exhibit_root)
+    if latest_run is not None:
+        if not _run_has_passed(active_store, exhibit.id, latest_run):
+            raise WorkspaceAlreadyExistsError(
+                f"Latest replay run for exhibit #{exhibit.id} has not passed yet: "
+                f"{latest_run.path}. Refusing to overwrite or start a new run."
+            )
+        next_run_number = latest_run.number + 1
+    else:
+        next_run_number = 1
+
+    try:
+        changes = get_changed_files(repo.path, exhibit.parent_sha, exhibit.fix_sha)
+        test_changes, _ = split_changed_files(changes)
+        workspace_dir = create_replay_workspace(
+            repo.path,
+            exhibit.parent_sha,
+            exhibit.fix_sha,
+            test_changes,
+            exhibit_root,
+            next_run_number,
+        )
+    except (GitError, WorkspaceError) as exc:
+        raise BugMuseumError(str(exc)) from exc
+
+    attempt = active_store.start_attempt(exhibit.id)
+    record_run_start_attempt(exhibit_root, next_run_number, attempt.id)
+    return ReplayResult(
+        exhibit=exhibit,
+        run_number=next_run_number,
+        workspace_path=workspace_dir,
+        attempt=attempt,
+    )
+
+
+def check_exhibit(
+    exhibit_id: int,
+    store: Store | None = None,
+    timeout: float = DEFAULT_TEST_TIMEOUT_SECONDS,
+) -> CheckResult:
+    """Check the latest replay run in a clean sandbox with canonical tests restored."""
+    active_store = _open_store(store)
+    exhibit, repo = _load_ready_exhibit_and_repo(active_store, exhibit_id)
+
+    exhibit_root = exhibit_workspace_root(active_store.db_path, exhibit.id)
+    latest_run = get_latest_run(exhibit_root)
+    if latest_run is None:
+        raise ValidationError(
+            f"No replay workspace found for exhibit #{exhibit.id}. "
+            f"Run 'bugmuseum replay {exhibit.id}' first."
+        )
+
+    pytest_error = check_pytest_available(repo.python_path)
+    if pytest_error is not None:
+        raise BugMuseumError(pytest_error)
+
+    try:
+        changes = get_changed_files(repo.path, exhibit.parent_sha, exhibit.fix_sha)
+        test_changes, _ = split_changed_files(changes)
+    except GitError as exc:
+        raise BugMuseumError(str(exc)) from exc
+
+    targets = select_pytest_targets(test_changes)
+    if not targets:
+        raise ValidationError(f"No runnable test targets found for exhibit #{exhibit.id}.")
+
+    already_passed = _run_has_passed(active_store, exhibit.id, latest_run)
+    started_at = utc_now_iso()
+
+    with tempfile.TemporaryDirectory() as check_tmp:
+        check_dir = Path(check_tmp) / "sandbox"
+        try:
+            sandbox = build_check_sandbox(
+                latest_run.path,
+                repo.path,
+                exhibit.parent_sha,
+                exhibit.fix_sha,
+                test_changes,
+                check_dir,
+            )
+        except (GitError, WorkspaceError, OSError) as exc:
+            raise BugMuseumError(f"Failed to prepare check sandbox: {exc}") from exc
+
+        run_result = run_pytest(
+            repo.python_path,
+            check_dir,
+            targets,
+            repo.path,
+            timeout=timeout,
+        )
+
+    finished_at = utc_now_iso()
+    result_code, detail = classify_check_result(run_result)
+
+    if already_passed:
+        attempt = None
+        attempt_recorded = False
+    else:
+        attempt = active_store.complete_open_attempt(
+            exhibit.id,
+            result_code,
+            finished_at=finished_at,
+            min_attempt_id=latest_run.start_attempt_id,
+        )
+        if attempt is None:
+            attempt = active_store.add_attempt(
+                exhibit.id,
+                started_at=started_at,
+                finished_at=finished_at,
+                result=result_code,
+                seen_solution=False,
+            )
+        attempt_recorded = True
+
+    return CheckResult(
+        exhibit=exhibit,
+        run=latest_run,
+        result=result_code,
+        detail=detail,
+        run_result=run_result,
+        sandbox=sandbox,
+        attempt=attempt,
+        already_passed=already_passed,
+        attempt_recorded=attempt_recorded,
+    )
