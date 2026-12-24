@@ -45,3 +45,33 @@ This document records design choices made while building Bug Museum.
 ### 10. Timestamps
 - **Choice:** Store timestamps as UTC ISO-8601 strings with second precision (`YYYY-MM-DDTHH:MM:SS+00:00`).
 - **Why:** Standard library only, unambiguous across timezones, and easy to parse and compare in later phases.
+
+## Phase 2: Git reader and `scan` with validation
+
+### 11. Diffing with `-z` and `--no-renames`
+- **Choice:** Use `git diff --name-status --no-renames -z <parent_sha> <fix_sha>` and raw bytes from `git show <sha>:<path>`.
+- **Why:** `-z` disables path quoting and handles spaces and Unicode reliably on Ubuntu and Windows. `--no-renames` represents renames and moves as a delete plus an add, making test-file overlay deterministic. Reading blobs as raw bytes avoids encoding/CRLF corruption.
+
+### 12. Snapshot isolation and leaked-import detection
+- **Choice:** Run pytest with `cwd=snapshot_dir`, put `snapshot_dir/src` (if present) and `snapshot_dir` first on `PYTHONPATH` (stripping live repo entries while preserving `.venv` site-packages), filter live repo paths from `sys.path` inside a small runner bootstrap passed via a JSON config file, and inspect `sys.modules` afterward for any imported module whose `__file__` resolves inside the live repo (outside `sys.prefix` / `sys.exec_prefix` / `sys.base_prefix` / `site-packages`).
+- **Why:** Guards against `.pth` editable installs, `src/`-layout fallthrough, and PEP 660 `MetaPathFinder` editable hooks on both Linux and Windows. Passing paths via JSON avoids escaping issues with backslashes, spaces, and quotes.
+
+### 13. Distinguishing real test failures from import/collection/setup errors
+- **Choice:** Pass an inline pytest plugin to `pytest.main(..., plugins=[collector])` and write a JSON report to a temporary file outside the snapshot. Parent validation requires `exit_code == 1`, `collected > 0`, zero collection/setup/teardown errors, `failed > 0`, and no leaked imports. Fix validation requires `exit_code == 0`, `collected > 0`, zero collection/setup/teardown errors, `failed == 0`, `passed > 0`, and no leaked imports.
+- **Why:** Pytest returns exit code `1` for fixture setup and teardown errors as well as assertion failures. Tracking report phases directly catches setup/teardown/collection errors without third-party plugins and keeps test stdout from corrupting the result.
+
+### 14. Selecting pytest targets vs overlaying test files
+- **Choice:** Overlay all changed test/support files (`tests/`, `test_*.py`, `*_test.py`, `conftest.py`) onto the parent snapshot (removing deleted ones). Pass only existing changed `test_*.py` / `*_test.py` files to pytest; if only support files (such as JSON fixtures or helpers) or `conftest.py` changed, pass the nearest containing `tests` folder (or parent directory when outside `tests/`).
+- **Why:** Avoids passing non-test support files (like JSON fixtures or helpers) as pytest arguments while still ensuring fixture/helper changes are overlaid and exercised against the right test folder.
+
+### 15. Saving missing-test/source `fix:` commits as `rejected`
+- **Choice:** Record `fix:` commits missing test files or source files as `rejected` with an explicit `reject_reason`.
+- **Why:** Matches the blueprint validation flow, keeps scanning idempotent, and explains why a `fix:` commit did not become a `ready` exhibit.
+
+### 16. Handling a target interpreter without pytest
+- **Choice:** Probe `import pytest` once per repo at the start of `scan`. Never install pytest automatically and do not record commits as `rejected` when pytest is missing; print an actionable error, continue scanning other repos, and exit non-zero.
+- **Why:** Missing pytest is a repo environment issue, not a bad commit. Recording commits as `rejected` would block them via `UNIQUE (repo_id, fix_sha)` even after pytest is installed.
+
+### 17. `scan --retry-rejected`
+- **Choice:** Keep `bugmuseum scan` taking no repo argument, and add `--retry-rejected` to revalidate existing `rejected` rows in place (`WHERE id = ? AND status = 'rejected'`). Never modify `ready` rows or `attempts`.
+- **Why:** Lets users recheck commits after fixing their environment (e.g. installing a missing dependency) while preserving exhibit IDs and existing history.

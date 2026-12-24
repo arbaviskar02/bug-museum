@@ -197,6 +197,103 @@ class Store:
             ).fetchall()
             return [_row_to_repo(row) for row in rows]
 
+    def get_exhibit_by_sha(self, repo_id: int, fix_sha: str) -> Exhibit | None:
+        """Fetch an exhibit by `(repo_id, fix_sha)`, if present."""
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT
+                    id, repo_id, fix_sha, parent_sha, title,
+                    test_files, status, reject_reason
+                FROM exhibits
+                WHERE repo_id = ? AND fix_sha = ?
+                """,
+                (repo_id, fix_sha),
+            ).fetchone()
+            return _row_to_exhibit(row) if row is not None else None
+
+    def add_exhibit(
+        self,
+        repo_id: int,
+        fix_sha: str,
+        parent_sha: str,
+        title: str,
+        test_files: tuple[str, ...] | list[str],
+        status: str,
+        reject_reason: str | None = None,
+    ) -> Exhibit:
+        """Insert a new exhibit row and return it."""
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """
+                INSERT INTO exhibits (
+                    repo_id, fix_sha, parent_sha, title,
+                    test_files, status, reject_reason
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    repo_id,
+                    fix_sha,
+                    parent_sha,
+                    title,
+                    json.dumps(list(test_files)),
+                    status,
+                    reject_reason,
+                ),
+            )
+            row = conn.execute(
+                """
+                SELECT
+                    id, repo_id, fix_sha, parent_sha, title,
+                    test_files, status, reject_reason
+                FROM exhibits
+                WHERE id = ?
+                """,
+                (cursor.lastrowid,),
+            ).fetchone()
+            return _row_to_exhibit(row)
+
+    def update_rejected_exhibit(
+        self,
+        exhibit_id: int,
+        parent_sha: str,
+        title: str,
+        test_files: tuple[str, ...] | list[str],
+        status: str,
+        reject_reason: str | None = None,
+    ) -> Exhibit:
+        """Update a rejected exhibit row in place without modifying ready rows or attempts."""
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE exhibits
+                SET parent_sha = ?, title = ?, test_files = ?, status = ?, reject_reason = ?
+                WHERE id = ? AND status = 'rejected'
+                """,
+                (
+                    parent_sha,
+                    title,
+                    json.dumps(list(test_files)),
+                    status,
+                    reject_reason,
+                    exhibit_id,
+                ),
+            )
+            if cursor.rowcount == 0:
+                raise LookupError(f"Rejected exhibit id not found: {exhibit_id}")
+            row = conn.execute(
+                """
+                SELECT
+                    id, repo_id, fix_sha, parent_sha, title,
+                    test_files, status, reject_reason
+                FROM exhibits
+                WHERE id = ?
+                """,
+                (exhibit_id,),
+            ).fetchone()
+            return _row_to_exhibit(row)
+
     def list_exhibits(self) -> list[tuple[Exhibit, str]]:
         """Return all exhibits paired with their repository path, ordered by id."""
         with self._connect() as conn:

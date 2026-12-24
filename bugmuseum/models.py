@@ -37,3 +37,20 @@ class Attempt:
     finished_at: str | None
     result: str | None
     seen_solution: bool
+
+
+@dataclass(frozen=True)
+class RunResult:
+    """Structured result from running pytest inside an isolated snapshot."""
+
+    exit_code: int | None
+    collected: int = 0
+    passed: int = 0
+    failed: int = 0
+    collection_errors: int = 0
+    setup_errors: int = 0
+    teardown_errors: int = 0
+    timed_out: bool = False
+    leaked_imports: tuple[str, ...] = ()
+    output: str = ""
+    error: str | None = None
