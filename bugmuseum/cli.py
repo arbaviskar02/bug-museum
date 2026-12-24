@@ -1,0 +1,92 @@
+"""Command-line interface for Bug Museum (no business logic)."""
+
+import argparse
+from collections.abc import Sequence
+from pathlib import Path
+import sys
+
+from bugmuseum.services import BugMuseumError, init_repo, list_overview
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the top-level argparse parser."""
+    parser = argparse.ArgumentParser(
+        prog="bugmuseum",
+        description="Turn past Git bug fixes into offline pytest practice exercises.",
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    init_parser = subparsers.add_parser(
+        "init",
+        help="Register a repository and its Python interpreter.",
+    )
+    init_parser.add_argument("repo", help="Path to the Git repository.")
+    init_parser.add_argument(
+        "--python",
+        dest="python_path",
+        default=None,
+        help="Path to the Python interpreter for this repository.",
+    )
+
+    subparsers.add_parser(
+        "list",
+        help="Show registered repositories, exhibits, status, and what is due.",
+    )
+
+    return parser
+
+
+def _print_init_result(result) -> None:
+    verb = "Updated" if result.action == "updated" else "Registered"
+    print(f"{verb} repo #{result.repo.id}: {result.repo.path}")
+    print(f"Python: {result.repo.python_path} ({result.python_source})")
+
+
+def _print_list_overview(overview) -> None:
+    if not overview.repos:
+        print(
+            "No repositories registered. "
+            "Run 'bugmuseum init <repo>' to register one."
+        )
+    else:
+        print("Registered repositories:")
+        for repo in overview.repos:
+            print(f"  #{repo.id}  {repo.path}  (python: {repo.python_path})")
+
+    if not overview.exhibits:
+        print("No exhibits yet.")
+    else:
+        print("Exhibits:")
+        print(f"  {'ID':<4} {'REPO':<20} {'STATUS':<10} {'DUE':<6} TITLE")
+        for exhibit, repo_path in overview.exhibits:
+            repo_name = Path(repo_path).name or repo_path
+            due = "-"
+            print(
+                f"  {exhibit.id:<4} {repo_name:<20} {exhibit.status:<10} "
+                f"{due:<6} {exhibit.title}"
+            )
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Entry point for the `bugmuseum` CLI."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        if args.command == "init":
+            result = init_repo(args.repo, python_path=args.python_path)
+            _print_init_result(result)
+        elif args.command == "list":
+            overview = list_overview()
+            _print_list_overview(overview)
+        else:
+            parser.error(f"Unknown command: {args.command}")
+    except BugMuseumError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
