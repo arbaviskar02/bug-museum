@@ -5,7 +5,7 @@ from collections.abc import Sequence
 from pathlib import Path
 import sys
 
-from bugmuseum.services import BugMuseumError, init_repo, list_overview
+from bugmuseum.services import BugMuseumError, init_repo, list_overview, scan_all
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -28,6 +28,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Path to the Python interpreter for this repository.",
     )
 
+    scan_parser = subparsers.add_parser(
+        "scan",
+        help="Find and validate fix: commits in registered repositories.",
+    )
+    scan_parser.add_argument(
+        "--retry-rejected",
+        action="store_true",
+        help="Revalidate previously rejected commits in place.",
+    )
+
     subparsers.add_parser(
         "list",
         help="Show registered repositories, exhibits, status, and what is due.",
@@ -40,6 +50,35 @@ def _print_init_result(result) -> None:
     verb = "Updated" if result.action == "updated" else "Registered"
     print(f"{verb} repo #{result.repo.id}: {result.repo.path}")
     print(f"Python: {result.repo.python_path} ({result.python_source})")
+
+
+def _print_scan_summaries(summaries) -> bool:
+    if not summaries:
+        print(
+            "No repositories registered. "
+            "Run 'bugmuseum init <repo>' to register one."
+        )
+        return False
+
+    had_error = False
+    for summary in summaries:
+        repo_name = Path(summary.repo.path).name or summary.repo.path
+        if summary.error is not None:
+            had_error = True
+            print(f"Error scanning {repo_name}: {summary.error}", file=sys.stderr)
+            continue
+        parts = [
+            f"ready={summary.ready}",
+            f"rejected={summary.rejected}",
+            f"skipped={summary.skipped}",
+        ]
+        if summary.retried_ready or summary.retried_rejected:
+            parts.append(
+                f"retried_ready={summary.retried_ready}"
+                f" retried_rejected={summary.retried_rejected}"
+            )
+        print(f"Scanned {repo_name}: " + ", ".join(parts))
+    return had_error
 
 
 def _print_list_overview(overview) -> None:
@@ -61,9 +100,12 @@ def _print_list_overview(overview) -> None:
         for exhibit, repo_path in overview.exhibits:
             repo_name = Path(repo_path).name or repo_path
             due = "-"
+            title = exhibit.title
+            if exhibit.status == "rejected" and exhibit.reject_reason:
+                title = f"{title} ({exhibit.reject_reason})"
             print(
                 f"  {exhibit.id:<4} {repo_name:<20} {exhibit.status:<10} "
-                f"{due:<6} {exhibit.title}"
+                f"{due:<6} {title}"
             )
 
 
@@ -76,6 +118,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "init":
             result = init_repo(args.repo, python_path=args.python_path)
             _print_init_result(result)
+        elif args.command == "scan":
+            summaries = scan_all(retry_rejected=args.retry_rejected)
+            if _print_scan_summaries(summaries):
+                return 1
         elif args.command == "list":
             overview = list_overview()
             _print_list_overview(overview)
