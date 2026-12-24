@@ -75,3 +75,25 @@ This document records design choices made while building Bug Museum.
 ### 17. `scan --retry-rejected`
 - **Choice:** Keep `bugmuseum scan` taking no repo argument, and add `--retry-rejected` to revalidate existing `rejected` rows in place (`WHERE id = ? AND status = 'rejected'`). Never modify `ready` rows or `attempts`.
 - **Why:** Lets users recheck commits after fixing their environment (e.g. installing a missing dependency) while preserving exhibit IDs and existing history.
+
+## Phase 3: `replay` and `check`
+
+### 18. Replay folder layout (`exhibit-<id>/run-<n>`) and no trace of the fix
+- **Choice:** Store each replay under `<bugmuseum_home>/workspaces/exhibit-<id>/run-<n>`, built in a sibling staging directory via `git archive <parent_sha>` plus test/support overlay from `<fix_sha>`, initialized with a fresh `git init` and a single generic baseline commit (`exercise baseline`, no remotes, no original author/title/SHA), then moved atomically into place. Keep `.runs.json` (mapping run number to its starting `attempt.id`) in `exhibit-<id>/`, outside `run-<n>/`.
+- **Why:** Keeps exercises isolated from the original repository with zero old history and zero Bug Museum metadata inside the exercise folder, while supporting a clean local `git diff` and atomic creation on failure.
+
+### 19. No overwriting old runs; new run only after a pass
+- **Choice:** Refuse `bugmuseum replay <id>` (printing the existing path and exiting non-zero) whenever the latest `run-<n>` has not yet recorded a `pass` attempt. Once the latest run has a recorded `pass`, `replay` creates `run-<n+1>` without overwriting or deleting earlier runs.
+- **Why:** Protects in-progress work from accidental loss while letting learners re-practice a solved exhibit cleanly.
+
+### 20. `check` sandbox restoration and `.venv` / `venv` exclusion
+- **Choice:** Always check the latest `run-<n>` by copying its contents into a clean temporary sandbox (excluding `.git`, `.venv`, `venv`, `__pycache__`, `.pytest_cache`, and `*.pyc`/`*.pyo`), deleting every sandbox file matching `is_test_file` (also pruning `.venv`, `venv`, `.git`, `__pycache__`, `.pytest_cache`), and copying back every test/support file from a canonical `parent_sha` + `fix_sha` test snapshot. Leave the replay folder untouched.
+- **Why:** Prevents test tampering from producing false passes while preserving modified, newly added (untracked), and deleted source files. Excluding `.venv` and `venv` from both copying and deletion avoids touching installed packages and keeps sandboxes fast and safe on Windows.
+
+### 21. Attempt lifecycle and repeated checks after a pass
+- **Choice:** `replay <id>` creates an open `attempts` row (`finished_at=NULL`, `result=NULL`). `check <id>` completes that open row on its first check and inserts a new completed row on later checks until the current run records a `pass`. Once a run has a recorded `pass` (tracked from its starting `attempt.id` via SQLite `attempts` + `.runs.json`), later `check` calls still execute and print the result but add no attempt rows. No schema change is needed (`PRAGMA user_version` stays `1`).
+- **Why:** Preserves clean `started_at`/`finished_at` history per run without polluting stats with post-pass re-checks, and keeps SQLite `attempts` as the single source of truth for pass state.
+
+### 22. Distinct `attempts.result` labels
+- **Choice:** Record `pass`, `fail`, `setup_error`, `collection_error`, `teardown_error`, `timeout`, and `error` distinctly in `attempts.result`. Return CLI exit code `0` for `pass` and `1` otherwise.
+- **Why:** Separates real test failures from fixture setup errors (which also exit `1` in pytest), import/syntax errors, and timeouts so Phase 4 stats and review scheduling remain accurate.
